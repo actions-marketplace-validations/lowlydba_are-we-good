@@ -6,8 +6,19 @@
  * reports the final result via @actions/core.
  */
 
+import process from "node:process";
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import * as core from "@actions/core";
-import { evaluateJobs, type Outcome, type JobDetail } from "./index.ts";
+import {
+  evaluateJobs,
+  shouldRecommendUbuntuSlim,
+  deriveCheckName,
+  deriveHeadSha,
+  renderBanner,
+  type Outcome,
+  type JobDetail,
+} from "./index.ts";
 
 /** ─── Summary ───────────────────────────────────────────────────────────── */
 
@@ -86,39 +97,133 @@ function logDebugDetails(outcome: Outcome): void {
   core.debug(`[are-we-good] Final result: ${outcome.result}`);
 }
 
-const ANSI_GREEN = "\x1b[32m";
-const ANSI_RED = "\x1b[31m";
-const ANSI_RESET = "\x1b[0m";
+/** ─── Runner notices ────────────────────────────────────────────────────── */
 
-const GOOD_BANNER = [
-  "  _____   ____   ____   _____ ",
-  " / ____| / __ \\ / __ \\ |  __ \\",
-  "| |  __ | |  | | |  | || |  | |",
-  "| | |_ || |  | | |  | || |  | |",
-  "| |__| || |__| | |__| || |__| |",
-  " \\_____| \\____/ \\____/ |_____/ ",
-];
+/**
+ * Emits a step notice recommending `ubuntu-slim` when running on a
+ * GitHub-hosted `ubuntu-latest` (or other stock Ubuntu VM) runner, to help
+ * right-size compute for a lightweight action like this one. `ImageOS`
+ * reports the same value ("ubuntu24", etc.) on both `ubuntu-latest` and
+ * `ubuntu-slim`, so the env-based check alone can't tell them apart — it's
+ * paired with a `/run/.containerenv` check, which only exists inside
+ * `ubuntu-slim`'s containerized runtime, to skip runners that are already slim.
+ */
+function notifyUbuntuSlimIfApplicable(): void {
+  if (!core.getBooleanInput("notify-ubuntu-slim")) return;
 
-const NOT_GOOD_BANNER = [
-  " _   _  ____ _______    _____  ____   ____  _____  ",
-  "| \\ | |/ __ \\__   __|  / ____|/ __ \\ / __ \\|  __ \\",
-  "|  \\| | |  | | | |    | |  __| |  | | |  | | |  | |",
-  "| . ` | |  | | | |    | | |_ | |  | | |  | | |  | |",
-  "| |\\  | |__| | | |    | |__| | |__| | |__| | |__| |",
-  "|_| \\_|\\____/  |_|     \\_____|\\____/ \\____/|_____/ ",
-];
+  const isAlreadySlim = existsSync("/run/.containerenv");
+  if (shouldRecommendUbuntuSlim(process.env, isAlreadySlim)) {
+    core.notice(
+      "Running on ubuntu-latest — consider switching to ubuntu-slim to right-size the runner for this lightweight action.",
+    );
+  }
+}
 
-function printFinalBanner(result: "success" | "failure"): void {
-  const banner = result === "success" ? GOOD_BANNER : NOT_GOOD_BANNER;
-  const color = result === "success" ? ANSI_GREEN : ANSI_RED;
-  const coloredBanner = banner.map((line) => `${color}${line}${ANSI_RESET}`).join("\n");
-  console.log(`\n${coloredBanner}`);
+/** ─── Custom check run ──────────────────────────────────────────────────── */
+
+/**
+ * Reads the PR's actual head commit SHA from the `pull_request` webhook
+ * payload on disk (`GITHUB_EVENT_PATH`). Returns `undefined` on any failure
+ * (missing path, unreadable file, malformed JSON, absent field) so the
+ * caller can fall back to `GITHUB_SHA`.
+ */
+async function readPullRequestHeadSha(env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  if (env.GITHUB_EVENT_NAME !== "pull_request" || !env.GITHUB_EVENT_PATH) return undefined;
+
+  try {
+    const raw = await readFile(env.GITHUB_EVENT_PATH, "utf8");
+    const payload = JSON.parse(raw) as { pull_request?: { head?: { sha?: string } } };
+    return payload.pull_request?.head?.sha;
+  } catch (err) {
+    core.warning(`are-we-good: Failed to read pull_request head SHA from event payload: ${err}`);
+    return undefined;
+  }
+}
+
+/**
+ * Optionally creates a standalone check run via the GitHub Checks API,
+ * named per-workflow by default (see `deriveCheckName`). This sidesteps the
+ * job-name collision footgun: when this action runs from a job with the
+ * same name in two or more workflows, their native job-level checks share
+ * one status-check name, so branch protection is satisfied by either one
+ * succeeding instead of requiring all of them. A custom check run created
+ * here is named independently of the job, so each workflow gets its own
+ * uniquely-named required check.
+ *
+ * Best-effort: failures are logged as warnings and never override the
+ * action's own pass/fail result.
+ *
+ * The check run's `head_sha` is resolved via `deriveHeadSha`: on
+ * `pull_request` events, `GITHUB_SHA` points at an ephemeral merge-preview
+ * commit rather than the PR's real head commit, so a check posted there
+ * would never appear on the PR or satisfy branch protection. The real head
+ * SHA is read from the `pull_request` webhook payload instead.
+ */
+async function maybeCreateCheckRun(outcome: Outcome): Promise<void> {
+  if (!core.getBooleanInput("create-check-run")) return;
+
+  const token = core.getInput("github-token");
+  if (!token) {
+    core.warning(
+      "are-we-good: 'create-check-run' is enabled but 'github-token' resolved to an empty string — skipping check run creation.",
+    );
+    return;
+  }
+
+  const repository = process.env.GITHUB_REPOSITORY;
+  const headSha = deriveHeadSha(process.env, await readPullRequestHeadSha(process.env));
+  if (!repository || !headSha) {
+    core.warning(
+      "are-we-good: Missing GITHUB_REPOSITORY/GITHUB_SHA — skipping check run creation.",
+    );
+    return;
+  }
+
+  const name = deriveCheckName(core.getInput("check-name"), process.env);
+  const apiUrl = process.env.GITHUB_API_URL ?? "https://api.github.com";
+
+  try {
+    const response = await fetch(`${apiUrl}/repos/${repository}/check-runs`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "are-we-good-action",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name,
+        head_sha: headSha,
+        status: "completed",
+        conclusion: outcome.result === "success" ? "success" : "failure",
+        output: {
+          title: outcome.result === "success" ? "All jobs passed" : "Unacceptable job result(s)",
+          summary: outcome.message,
+        },
+      }),
+    });
+
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      core.warning(
+        `are-we-good: Failed to create check run '${name}' (${response.status}): ${body}`,
+      );
+      return;
+    }
+
+    core.debug(`are-we-good: Created check run '${name}'.`);
+  } catch (err) {
+    core.warning(`are-we-good: Failed to create check run '${name}': ${err}`);
+  }
 }
 
 /** ─── Entry point ───────────────────────────────────────────────────────── */
 
 async function main(): Promise<void> {
   try {
+    notifyUbuntuSlimIfApplicable();
+
     const outcome = evaluateJobs(
       core.getInput("jobs", { required: true }),
       core.getInput("allowed-to-skip"),
@@ -137,6 +242,10 @@ async function main(): Promise<void> {
       logDebugDetails(outcome);
     }
 
+    await maybeCreateCheckRun(outcome).catch((err) =>
+      core.warning(`are-we-good: Failed to create check run: ${err}`),
+    );
+
     core.setOutput("result", outcome.result);
     core.setOutput("are-we-good", outcome.result === "success" ? "true" : "false");
 
@@ -146,10 +255,10 @@ async function main(): Promise<void> {
       core.setFailed(outcome.message);
     }
 
-    printFinalBanner(outcome.result);
+    console.log(`\n${renderBanner(outcome.result)}`);
   } catch (err) {
     core.setFailed(`are-we-good: ${err}`);
-    printFinalBanner("failure");
+    console.log(`\n${renderBanner("failure")}`);
   }
 }
 

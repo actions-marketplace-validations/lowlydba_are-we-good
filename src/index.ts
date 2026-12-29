@@ -59,6 +59,144 @@ export interface Outcome {
   readonly details: ReadonlyArray<JobDetail>;
 }
 
+/** ─── Runner detection ──────────────────────────────────────────────────── */
+
+/** The subset of `process.env` needed to detect the runner environment. */
+export interface RunnerEnv {
+  readonly RUNNER_ENVIRONMENT?: string;
+  readonly RUNNER_OS?: string;
+  readonly ImageOS?: string;
+}
+
+/**
+ * Detects whether the workflow is running on a GitHub-hosted Ubuntu runner
+ * (any variant — full VM or slim container). There's no direct
+ * "ubuntu-latest" signal exposed to actions, so this infers it from
+ * `RUNNER_ENVIRONMENT` being "github-hosted" plus the Linux `ImageOS` value
+ * GitHub sets on its hosted Ubuntu images (e.g. "ubuntu24", "ubuntu22").
+ * `ImageOS` alone can't distinguish `ubuntu-latest` from `ubuntu-slim` —
+ * both report the same value — so callers must additionally rule out the
+ * slim container runtime (see `isGithubHostedUbuntuRunner`'s caller in
+ * main.ts, which checks for `/run/.containerenv`).
+ */
+export function isGithubHostedUbuntuRunner(env: RunnerEnv): boolean {
+  return (
+    env.RUNNER_ENVIRONMENT === "github-hosted" &&
+    env.RUNNER_OS === "Linux" &&
+    !!env.ImageOS?.startsWith("ubuntu")
+  );
+}
+
+/**
+ * Combines the hosted-Ubuntu check with a container-runtime signal to decide
+ * whether to recommend switching to `ubuntu-slim`. `hasContainerEnvFile`
+ * should reflect whether `/run/.containerenv` exists — that file is only
+ * present inside `ubuntu-slim`'s containerized runtime, not on the
+ * `ubuntu-latest` VM, so its presence means the runner is already slim and
+ * no recommendation is needed.
+ */
+export function shouldRecommendUbuntuSlim(env: RunnerEnv, hasContainerEnvFile: boolean): boolean {
+  return isGithubHostedUbuntuRunner(env) && !hasContainerEnvFile;
+}
+
+/** ─── Check run naming ──────────────────────────────────────────────────── */
+
+/** The subset of `process.env` needed to derive a default check run name. */
+export interface CheckNameEnv {
+  readonly GITHUB_WORKFLOW?: string;
+}
+
+/**
+ * Derives the name for the optional custom check run created via the Checks
+ * API (see `create-check-run` in main.ts).
+ *
+ * Two (or more) workflows that each run this action from a job named the
+ * same thing (e.g. `are-we-good`) produce colliding native job-level checks —
+ * GitHub treats them as the same required status check, so either one
+ * succeeding satisfies branch protection. Prefixing with the workflow name
+ * (always available via `GITHUB_WORKFLOW`, no user input required) makes the
+ * default name unique per workflow without any extra configuration.
+ *
+ * An explicit `overrideName` always wins, letting callers opt into their own
+ * naming scheme (e.g. to keep a stable name across a workflow rename).
+ */
+export function deriveCheckName(overrideName: string, env: CheckNameEnv): string {
+  const trimmed = overrideName.trim();
+  if (trimmed) return trimmed;
+
+  const workflow = env.GITHUB_WORKFLOW?.trim();
+  return workflow ? `${workflow} / are-we-good` : "are-we-good";
+}
+
+/** ─── Check run target SHA ──────────────────────────────────────────────── */
+
+/** The subset of `process.env` needed to derive the check run's target SHA. */
+export interface HeadShaEnv {
+  readonly GITHUB_SHA?: string;
+  readonly GITHUB_EVENT_NAME?: string;
+}
+
+/**
+ * Derives the `head_sha` to attach the custom check run to (see
+ * `maybeCreateCheckRun` in main.ts).
+ *
+ * For `pull_request`-triggered workflows, `GITHUB_SHA` is the ephemeral
+ * merge-preview commit created by GitHub for the run — not the PR's actual
+ * head commit — so a check posted there never shows up on the PR and can
+ * never satisfy branch protection. `pullRequestHeadSha` (read from the
+ * `pull_request` webhook payload by the caller) is the real head commit and
+ * takes precedence whenever the event is `pull_request` and it's available;
+ * every other event falls back to `GITHUB_SHA`, which already points at the
+ * commit being built.
+ */
+export function deriveHeadSha(env: HeadShaEnv, pullRequestHeadSha?: string): string | undefined {
+  if (env.GITHUB_EVENT_NAME === "pull_request" && pullRequestHeadSha) {
+    return pullRequestHeadSha;
+  }
+  return env.GITHUB_SHA;
+}
+
+/** ─── Final banner ──────────────────────────────────────────────────────── */
+
+/** 5-row pixel font, covering only the letters in "GOOD" and "NOT GOOD". */
+const FONT: Readonly<Record<string, ReadonlyArray<string>>> = {
+  G: [".###", "#...", "#.##", "#..#", ".###"],
+  O: [".##.", "#..#", "#..#", "#..#", ".##."],
+  D: ["###.", "#..#", "#..#", "#..#", "###."],
+  N: ["#..#", "##.#", "#.##", "#..#", "#..#"],
+  T: ["#####", "..#..", "..#..", "..#..", "..#.."],
+  " ": [".", ".", ".", ".", "."],
+};
+
+/** xterm-256 colours, one per font row, lit from the top. */
+const BANNER_COLORS = {
+  success: [120, 83, 46, 40, 34],
+  failure: [217, 210, 203, 196, 160],
+} as const;
+
+/**
+ * Renders the pass/fail banner using the `solid` target of the pixel sprite
+ * format (https://lowlysre.github.io/gh-pixel-editor/): each filled cell is
+ * `▀` with foreground = background, so the log viewer paints it as a gapless
+ * block. Each pixel is two cells wide to keep it roughly square.
+ */
+export function renderBanner(result: Outcome["result"]): string {
+  const text = result === "success" ? "GOOD" : "NOT GOOD";
+
+  return BANNER_COLORS[result]
+    .map((color, y) =>
+      [...text]
+        .map((ch) => FONT[ch][y])
+        .join(".")
+        .replace(/#+|\./g, (run) =>
+          run === "."
+            ? "  "
+            : `\x1b[38;5;${color}m\x1b[48;5;${color}m${"▀▀".repeat(run.length)}\x1b[0m`,
+        ),
+    )
+    .join("\n");
+}
+
 /** ─── Public API ─────────────────────────────────────────────────────────── */
 
 /**

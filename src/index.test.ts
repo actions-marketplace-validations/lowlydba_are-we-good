@@ -1,6 +1,27 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { evaluateJobs } from "./index.ts";
+import {
+  evaluateJobs,
+  isGithubHostedUbuntuRunner,
+  shouldRecommendUbuntuSlim,
+  deriveCheckName,
+  deriveHeadSha,
+  renderBanner,
+} from "./index.ts";
+
+describe("renderBanner", () => {
+  it("draws solid cells in equal-width rows for both results", () => {
+    for (const result of ["success", "failure"] as const) {
+      // eslint-disable-next-line no-control-regex
+      const rows = renderBanner(result)
+        .replace(/\x1b\[[\d;]*m/g, "")
+        .split("\n");
+      assert.equal(rows.length, 5);
+      assert.equal(new Set(rows.map((r) => r.length)).size, 1);
+      assert.match(rows.join(""), /^[▀ ]+$/);
+    }
+  });
+});
 
 /** Builds the JSON string that `toJSON(needs)` produces in a calling workflow. */
 function makeJobs(map: Record<string, string>): string {
@@ -150,5 +171,130 @@ describe("evaluateJobs", () => {
     const { details } = evaluateJobs(makeJobs({ build: "failure" }), "", "", "");
     assert.equal(details[0].reason, "rejected");
     assert.equal(details[0].acceptable, false);
+  });
+});
+
+describe("isGithubHostedUbuntuRunner", () => {
+  it("github-hosted Linux ubuntu-latest image → true", () => {
+    assert.equal(
+      isGithubHostedUbuntuRunner({
+        RUNNER_ENVIRONMENT: "github-hosted",
+        RUNNER_OS: "Linux",
+        ImageOS: "ubuntu24",
+      }),
+      true,
+    );
+  });
+
+  it("self-hosted runner → false", () => {
+    assert.equal(
+      isGithubHostedUbuntuRunner({
+        RUNNER_ENVIRONMENT: "self-hosted",
+        RUNNER_OS: "Linux",
+        ImageOS: "ubuntu24",
+      }),
+      false,
+    );
+  });
+
+  it("github-hosted non-Linux runner → false", () => {
+    assert.equal(
+      isGithubHostedUbuntuRunner({
+        RUNNER_ENVIRONMENT: "github-hosted",
+        RUNNER_OS: "Windows",
+        ImageOS: "win22",
+      }),
+      false,
+    );
+  });
+
+  it("missing ImageOS → false", () => {
+    assert.equal(
+      isGithubHostedUbuntuRunner({
+        RUNNER_ENVIRONMENT: "github-hosted",
+        RUNNER_OS: "Linux",
+      }),
+      false,
+    );
+  });
+});
+
+describe("shouldRecommendUbuntuSlim", () => {
+  const hostedUbuntuEnv = {
+    RUNNER_ENVIRONMENT: "github-hosted",
+    RUNNER_OS: "Linux",
+    ImageOS: "ubuntu24",
+  };
+
+  it("hosted ubuntu-latest VM, no containerenv → true", () => {
+    assert.equal(shouldRecommendUbuntuSlim(hostedUbuntuEnv, false), true);
+  });
+
+  it("hosted ubuntu-slim (containerenv present) → false", () => {
+    // ImageOS reports the same value on ubuntu-latest and ubuntu-slim, so
+    // the containerenv file is what rules out an already-slim runner.
+    assert.equal(shouldRecommendUbuntuSlim(hostedUbuntuEnv, true), false);
+  });
+
+  it("self-hosted, no containerenv → false", () => {
+    assert.equal(
+      shouldRecommendUbuntuSlim(
+        { RUNNER_ENVIRONMENT: "self-hosted", RUNNER_OS: "Linux", ImageOS: "ubuntu24" },
+        false,
+      ),
+      false,
+    );
+  });
+});
+
+describe("deriveCheckName", () => {
+  it("no override, workflow name present → '<workflow> / are-we-good'", () => {
+    assert.equal(deriveCheckName("", { GITHUB_WORKFLOW: "CI" }), "CI / are-we-good");
+  });
+
+  it("no override, workflow name missing → 'are-we-good'", () => {
+    assert.equal(deriveCheckName("", {}), "are-we-good");
+  });
+
+  it("blank/whitespace-only workflow name → 'are-we-good'", () => {
+    assert.equal(deriveCheckName("", { GITHUB_WORKFLOW: "   " }), "are-we-good");
+  });
+
+  it("explicit override wins over derived name", () => {
+    assert.equal(deriveCheckName("custom-check", { GITHUB_WORKFLOW: "CI" }), "custom-check");
+  });
+
+  it("override is trimmed", () => {
+    assert.equal(deriveCheckName("  custom-check  ", { GITHUB_WORKFLOW: "CI" }), "custom-check");
+  });
+});
+
+describe("deriveHeadSha", () => {
+  it("pull_request event with a PR head SHA available → uses the PR head SHA", () => {
+    assert.equal(
+      deriveHeadSha(
+        { GITHUB_EVENT_NAME: "pull_request", GITHUB_SHA: "merge-preview-sha" },
+        "pr-head-sha",
+      ),
+      "pr-head-sha",
+    );
+  });
+
+  it("pull_request event with no PR head SHA available → falls back to GITHUB_SHA", () => {
+    assert.equal(
+      deriveHeadSha({ GITHUB_EVENT_NAME: "pull_request", GITHUB_SHA: "merge-preview-sha" }),
+      "merge-preview-sha",
+    );
+  });
+
+  it("non-pull_request event → uses GITHUB_SHA even if a PR head SHA is passed", () => {
+    assert.equal(
+      deriveHeadSha({ GITHUB_EVENT_NAME: "push", GITHUB_SHA: "push-sha" }, "pr-head-sha"),
+      "push-sha",
+    );
+  });
+
+  it("no GITHUB_SHA and no PR head SHA → undefined", () => {
+    assert.equal(deriveHeadSha({ GITHUB_EVENT_NAME: "pull_request" }), undefined);
   });
 });

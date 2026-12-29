@@ -1,42 +1,19 @@
-# are-we-good <!-- omit in toc -->
+![are-we-good: job and matrix statuses rolled up into one pass/fail check](assets/hero.png)
 
 [![CI](https://github.com/lowlydba/are-we-good/actions/workflows/ci.yml/badge.svg)](https://github.com/lowlydba/are-we-good/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/lowlydba/are-we-good/badge)](https://scorecard.dev/viewer/?uri=github.com/lowlydba/are-we-good)
 [![immutable release ruleset](https://img.shields.io/badge/immutable%20tags-active-green?logo=github)](https://github.com/lowlydba/are-we-good/rules/14655229)
 [![sustainable-npm](https://img.shields.io/badge/sustainable--npm-🌱-blue?style=flat)](https://github.com/lowlydba/sustainable-npm)
 
 Aggregates multiple job and matrix statuses into a single pass/fail status check.
 
-* 🔒 single dependency (Github's `@actions/core` package)
-* 📌 immutable releases — tags are locked via [repository rulesets](https://github.com/lowlydba/are-we-good/rules)
+- 🔒 single dependency (GitHub's `@actions/core` package)
+- 📌 immutable releases — tags are locked via [repository rulesets](https://github.com/lowlydba/are-we-good/rules)
 
-## Table of Contents <!-- omit in toc -->
+## Usage
 
-- [Tutorial](#tutorial)
-- [How-to Guides](#how-to-guides)
-  - [Allow specific jobs to fail or be cancelled](#allow-specific-jobs-to-fail-or-be-cancelled)
-  - [Require explicit skip allowlists](#require-explicit-skip-allowlists)
-  - [Disable the step summary](#disable-the-step-summary)
-  - [Troubleshoot decisions with debug logs](#troubleshoot-decisions-with-debug-logs)
-- [Reference](#reference)
-  - [Inputs](#inputs)
-  - [Outputs](#outputs)
-  - [Decision table](#decision-table)
-  - [Calling workflow contract](#calling-workflow-contract)
-- [Explanation](#explanation)
-  - [Why this action exists](#why-this-action-exists)
-  - [Output](#output)
-    - [Job Summary](#job-summary)
-    - [Logs](#logs)
-
-## Tutorial
-
-This quick start shows the smallest complete setup.
-
-1. Add your normal CI jobs.
-2. Add a final `are-we-good` job that depends on those jobs.
-3. Pass `jobs: ${{ toJSON(needs) }}`.
-4. Set `if: always()` so the final job runs even when upstream jobs fail.
+Add a final job that depends on your CI jobs, runs `if: always()`, and passes `jobs: ${{ toJSON(needs) }}`.
 
 ```yaml
 jobs:
@@ -58,124 +35,78 @@ jobs:
           jobs: ${{ toJSON(needs) }}
 ```
 
-Expected result:
-- `are-we-good` produces a single pass/fail check you can require in branch protection.
-- A markdown step summary is written by default.
+Require the `are-we-good` check in branch protection. It stays the same as jobs and matrix dimensions change.
 
-## How-to Guides
-
-### Allow specific jobs to fail or be cancelled
-
-Use allowlists when some jobs are advisory.
+## Allowlists
 
 ```yaml
+with:
+  jobs: ${{ toJSON(needs) }}
+  allowed-to-fail: lint
+  allowed-to-cancel: lint
+  allowed-to-skip: docs-only-job
+```
+
+Every job may be skipped by default. Setting `allowed-to-skip` limits skips to the listed jobs.
+
+## Uniquely-named check run
+
+The native check is named after the job, so same-named jobs in two workflows share one required check, satisfied when _either_ succeeds. To get a check per workflow, named `"<workflow name> / are-we-good"`, enable `create-check-run`:
+
+```yaml
+permissions:
+  checks: write
+
 jobs:
-  test:
-    strategy:
-      matrix:
-        node: [22, 24]
-    runs-on: ubuntu-latest
-    steps:
-      - run: npm test
-
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - run: npm run lint
-
   are-we-good:
-    runs-on: ubuntu-latest
-    needs: [test, lint]
+    runs-on: ubuntu-slim
+    needs: [test]
     if: always()
     steps:
       - uses: lowlydba/are-we-good@375b418aa07a163e0614537a3fa5c51e53a757e9 # v1.0.0
         with:
           jobs: ${{ toJSON(needs) }}
-          allowed-to-fail: lint
-          allowed-to-cancel: lint
+          create-check-run: "true"
 ```
 
-### Require explicit skip allowlists
+Then require the created check (e.g. `"CI / are-we-good"`) instead of the job-level one.
 
-By default, skipped jobs are accepted for all jobs. To require explicit skip permissions, set `allowed-to-skip` to a non-empty list.
+## Inputs
 
-```yaml
-with:
-  jobs: ${{ toJSON(needs) }}
-  allowed-to-skip: docs-only-job
-```
+| Input                | Required | Default               | Description                                                                                                         |
+| -------------------- | -------- | --------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `jobs`               | yes      | —                     | JSON string of job results. Pass `${{ toJSON(needs) }}` from the calling workflow.                                  |
+| `allowed-to-skip`    | no       | `""`                  | Comma-separated job names whose `skipped` result is acceptable. Empty = all jobs may be skipped (wildcard).         |
+| `allowed-to-cancel`  | no       | `""`                  | Comma-separated job names whose `cancelled` result is acceptable.                                                   |
+| `allowed-to-fail`    | no       | `""`                  | Comma-separated job names whose `failure` result is acceptable.                                                     |
+| `summary`            | no       | `true`                | Set to `false` to disable the markdown step summary table.                                                          |
+| `notify-ubuntu-slim` | no       | `true`                | Set to `false` to disable the notice recommending [`ubuntu-slim`](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) on `ubuntu-latest`. |
+| `create-check-run`   | no       | `false`               | Set to `true` to create a uniquely-named check run via the Checks API. Requires `github-token` and `checks: write`. |
+| `check-name`         | no       | `""`                  | Overrides the default `"<workflow name> / are-we-good"` name used when `create-check-run` is enabled.               |
+| `github-token`       | no       | `${{ github.token }}` | Token used to create the check run when `create-check-run` is enabled. Requires `checks: write`.                    |
 
-### Disable the step summary
+## Outputs
 
-```yaml
-with:
-  jobs: ${{ toJSON(needs) }}
-  summary: "false"
-```
+| Key           | Value                      |
+| ------------- | -------------------------- |
+| `result`      | `"success"` \| `"failure"` |
+| `are-we-good` | `"true"` \| `"false"`      |
 
-### Troubleshoot decisions with debug logs
+## Decision table
 
-Enable runner debug mode in GitHub Actions to emit per-job decision logs.
+| Result      | Default behavior   | Override input      |
+| ----------- | ------------------ | ------------------- |
+| `success`   | ✅ always ok       | n/a                 |
+| `skipped`   | ✅ ok for all jobs | `allowed-to-skip`   |
+| `cancelled` | ❌ fails           | `allowed-to-cancel` |
+| `failure`   | ❌ fails           | `allowed-to-fail`   |
 
-- Docs: [Enable debug logging](https://docs.github.com/en/actions/monitoring-and-troubleshooting-workflows/enabling-debug-logging)
+## Output
 
-## Reference
+Each run writes a step summary table and prints the result to the log. [Runner debug logging](https://docs.github.com/en/actions/monitoring-and-troubleshooting-workflows/enabling-debug-logging) adds per-job decisions.
 
-### Inputs
+![log output screenshot](assets/log-output-screenshot.png)
 
-| Input               | Required | Default  | Description |
-|---------------------|----------|----------|-------------|
-| jobs                |  yes   | —        | JSON string of job results. Pass ${{ toJSON(needs) }} from the calling workflow. |
-| allowed-to-skip     | no       | ""       | Comma-separated list of job names whose skipped result is acceptable. Empty = all jobs may be skipped (wildcard). |
-| allowed-to-cancel   | no       | ""       | Comma-separated list of job names whose cancelled result is acceptable. |
-| allowed-to-fail     | no       | ""       | Comma-separated list of job names whose failure result is acceptable. |
-| summary             | no       | "true"   | Set to "false" to disable the markdown step summary table. |
+## Related
 
-### Outputs
-
-| Key          | Value                  |
-|--------------|------------------------|
-| result       | "success" \| "failure" |
-| are-we-good  | "true" \| "false"      |
-
-### Decision table
-
-| Result      | Default behavior       | Override input      |
-|-------------|------------------------|---------------------|
-| success     | ✅ always ok           | n/a                 |
-| skipped     | ✅ ok for all jobs     | allowed-to-skip     |
-| cancelled   | ❌ fails               | allowed-to-cancel   |
-| failure     | ❌ fails               | allowed-to-fail     |
-
-### Calling workflow contract
-
-* Run this action in a final job.
-* Use `needs: [job-a, job-b, ...]`.
-* Use `if: always()`.
-* Pass `jobs: ${{ toJSON(needs) }}`.
-
-## Explanation
-
-### Why this action exists
-
-The usual native approach is a final job with a `run: |` step that checks `${{ contains(needs.*.result, 'failure') }}` and exits 1. That works for the happy path, but it isn't ideal:
-
-* It treats every skipped or cancelled job as a failure unless you manually handle each case with nested conditionals.
-* It gives you no visibility: the step produces no output, no per-job breakdown, and no indication of which job caused the failure.
-* Once you have matrix jobs, path-filtered jobs, or advisory jobs that are allowed to fail, the if-expression grows into something fragile and hard to review.
-
-are-we-good replaces that pattern with a single action that is easy to read and configure. It handles skipped, cancelled, and failed jobs through explicit allowlists and writes a step summary table with a per-job breakdown. When runner debug mode is on, it emits per-job decision logs so you can trace exactly why a check passed or failed, even if you aren't a GitHub Workflow expert.
-
-It also simplifies branch protection. GitHub requires you to list every required status check by name, and when you run a [matrix build](https://docs.github.com/en/actions/using-jobs/using-a-matrix-for-your-jobs) those names include the matrix values, so the list grows every time a dimension changes. are-we-good reports a single named check regardless of how many jobs feed into it, which means your branch protection configuration stays stable as your matrix evolves.
-
-The same idea applies to monorepos: jobs filtered by changed paths may be skipped on a given PR yet still appear as required checks. Because are-we-good accepts skipped jobs by default, filtered jobs never block a merge.
-
-### Output
-
-#### Job Summary
-
-![github summary screenshot]({4A4C56D7-9C97-4B2B-B423-64EA56329299}.png)
-
-#### Logs
-
-![log output screenshot]({D49B13FE-64B9-4BF1-BE48-D2839584A03B}.png)
+- [are-we-changed](https://github.com/lowlysre/are-we-changed) reports the files a push, pull request, or merge group changed, filtered by glob patterns, with zero runtime dependencies and no build step.
